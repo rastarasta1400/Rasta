@@ -1,0 +1,448 @@
+Attribute VB_Name = "modTalfigh_Final_CleanOutput"
+Option Explicit
+
+ ===== Success Dialog (No external API, Excel 2016 safe) =====
+Private Sub ShowSuccess()
+    Dim sTitle As String, sMsg As String
+    sTitle = "واحد بودجه ی اداره کل استان خوزستان"
+    sMsg = "همکار محترم" & vbCrLf & "عملیات تلفیق فایل های شعب با موفقیت به پایان رسید"
+    MsgBox sMsg, vbInformation + vbOKOnly, sTitle
+End Sub
+ ============================================================
+
+Private Function MinLng(ByVal a As Long, ByVal b As Long) As Long
+    If a < b Then MinLng = a Else MinLng = b
+End Function
+
+Private Function ColLetterToNumber(ByVal s As String) As Long
+    Dim i As Long, ch As String, n As Long
+    s = UCase$(Trim$(s))
+    For i = 1 To Len(s)
+        ch = Mid$(s, i, 1)
+        If ch < "A" Or ch > "Z" Then Exit For
+        n = n * 26 + (Asc(ch) - 64)
+    Next i
+    ColLetterToNumber = n
+End Function
+
+Private Function LastUsedRow(ws As Worksheet) As Long
+    On Error Resume Next
+    Dim c As Range
+    Set c = ws.Cells.Find(What:="*", LookIn:=xlFormulas, LookAt:=xlPart, SearchOrder:=xlByRows, SearchDirection:=xlPrevious)
+    If Not c Is Nothing Then
+        LastUsedRow = c.Row
+    Else
+        LastUsedRow = ws.UsedRange.Row + ws.UsedRange.Rows.Count - 1
+    End If
+End Function
+
+Private Function LastUsedCol(ws As Worksheet) As Long
+    On Error Resume Next
+    Dim c As Range
+    Set c = ws.Cells.Find(What:="*", LookIn:=xlFormulas, LookAt:=xlPart, SearchOrder:=xlByColumns, SearchDirection:=xlPrevious)
+    If Not c Is Nothing Then
+        LastUsedCol = c.Column
+    Else
+        LastUsedCol = ws.UsedRange.Column + ws.UsedRange.Columns.Count - 1
+    End If
+End Function
+
+Private Function NormalizeFa(ByVal txt As String) As String
+    Dim s As String
+    s = txt
+    s = Replace(s, "ي", "ي")
+    s = Replace(s, "ك", "ک")
+    NormalizeFa = s
+End Function
+
+Private Function RowIsEmpty(ws As Worksheet, ByVal r As Long, ByVal c1 As Long, ByVal c2 As Long) As Boolean
+    If c1 > c2 Then RowIsEmpty = True: Exit Function
+    RowIsEmpty = (Application.WorksheetFunction.CountA(ws.Range(ws.Cells(r, c1), ws.Cells(r, c2))) = 0)
+End Function
+
+Private Function DetectTextColumns(ws As Worksheet) As Long
+    Dim rCheck As Long, cCheck As Long, lastColCheck As Long
+    Dim textColCount As Long, minTextCols As Long, minSet As Boolean
+    Dim val As Variant, lastRowCheck As Long
+    lastColCheck = LastUsedCol(ws)
+    If lastColCheck <= 0 Then
+        DetectTextColumns = 0
+        Exit Function
+    End If
+    minSet = False
+    lastRowCheck = MinLng(10, LastUsedRow(ws))
+    For rCheck = 3 To lastRowCheck
+        textColCount = 0
+        For cCheck = 1 To lastColCheck
+            val = ws.Cells(rCheck, cCheck).Value2
+            If Len(Trim$(CStr(val))) > 0 Then
+                If Not VBA.IsNumeric(val) Then
+                    textColCount = textColCount + 1
+                Else
+                    Exit For
+                End If
+            End If
+        Next cCheck
+        If textColCount > 0 Then
+            If Not minSet Then
+                minTextCols = textColCount: minSet = True
+            ElseIf textColCount < minTextCols Then
+                minTextCols = textColCount
+            End If
+        End If
+    Next rCheck
+    If minSet Then DetectTextColumns = minTextCols Else DetectTextColumns = 0
+End Function
+
+Private Sub StoreRowForAppend(ByRef appendData As Object, ByVal sheetKey As String, ByVal branchKey As String, ByVal ws As Worksheet, ByVal r As Long, ByVal lastCol As Long)
+    Dim uniqueKey As String
+    Dim rowData As Object
+    Dim c As Long
+    uniqueKey = branchKey & "_R" & CStr(r)
+    If Not appendData.Exists(sheetKey) Then
+        Set appendData(sheetKey) = CreateObject("Scripting.Dictionary")
+    End If
+    Set rowData = CreateObject("Scripting.Dictionary")
+    rowData("BranchCode") = branchKey
+    rowData("OriginalRow") = r
+    rowData("MaxCol") = lastCol
+    For c = 1 To lastCol
+        rowData("C" & c) = ws.Cells(r, c).Value2
+    Next c
+    appendData(sheetKey)(uniqueKey) = rowData
+End Sub
+
+Private Function ParseColListToNumbers(ByVal s As String) As Variant
+    Dim parts As Variant, i As Long, tmp As String, colNum As Long
+    Dim result() As Long, cnt As Long
+    parts = Split(s, ",")
+    ReDim result(0 To UBound(parts))
+    cnt = 0
+    For i = LBound(parts) To UBound(parts)
+        tmp = Trim$(parts(i))
+        If Len(tmp) > 0 Then
+            If VBA.IsNumeric(tmp) Then
+                colNum = CLng(tmp)
+            Else
+                colNum = ColLetterToNumber(tmp)
+            End If
+            If colNum > 0 Then
+                result(cnt) = colNum
+                cnt = cnt + 1
+            End If
+        End If
+    Next i
+    If cnt = 0 Then
+        ParseColListToNumbers = Array()
+    Else
+        ReDim Preserve result(0 To cnt - 1)
+        ParseColListToNumbers = result
+    End If
+End Function
+
+Private Function FindTemplateFile(ByVal mainFolder As String) As String
+    Dim fso As Object, f As Object, fld As Object
+    Set fso = CreateObject("Scripting.FileSystemObject")
+    Set fld = fso.GetFolder(mainFolder)
+    For Each f In fld.Files
+        If InStr(1, f.Name, "talfigh", vbTextCompare) > 0 Then
+            If (f.Name Like "*.xls") Or (f.Name Like "*.xlsx") Or (f.Name Like "*.xlsm") Then
+                FindTemplateFile = f.Path
+                Exit Function
+            End If
+        End If
+    Next f
+    FindTemplateFile = ""
+End Function
+
+Private Function BuildOutputPathAsXls(ByVal mainFolder As String, ByVal templatePath As String) As String
+    Dim baseName As String
+    Dim dotPos As Long
+    dotPos = InStrRev(templatePath, ".")
+    If dotPos > 0 Then
+        baseName = Left$(templatePath, dotPos - 1)
+    Else
+        baseName = templatePath
+    End If
+    BuildOutputPathAsXls = baseName & "_UPDATED_" & Format(Now, "yyyymmdd_HHMMSS") & ".xls"
+End Function
+
+Private Function InIntArray(arr As Variant, val As Long) As Boolean
+    On Error GoTo notArray
+    Dim x As Variant
+    For Each x In arr
+        If val = CLng(x) Then
+            InIntArray = True
+            Exit Function
+        End If
+    Next
+    InIntArray = False
+    Exit Function
+notArray:
+    InIntArray = False
+End Function
+
+Private Function IsDateFormatted(cell As Range) As Boolean
+    Dim fmt As String
+    fmt = cell.NumberFormat
+    If InStr(fmt, "yy") Or InStr(fmt, "dd") Or InStr(fmt, "mm") Then
+        IsDateFormatted = True
+    Else
+        IsDateFormatted = False
+    End If
+End Function
+
+Public Sub TalfighShobehHa_V5_Final()
+    Dim wbTemplate As Workbook, wbBranch As Workbook
+    Dim wsTemplate As Worksheet, wsBranch As Worksheet
+    Dim mainFolder As String, templatePath As String
+    Dim branchFilePaths As Object
+    Dim sumsMap As Object, appendData As Object
+    Dim fso As Object, shell As Object, folder As Object
+    Dim includeSheets As Object
+    Dim Ostart As Object, Otxt As Object, Oincl As Object, Ofull As Object, Oappend As Object
+    Dim branchKey As Variant
+    Dim sheetName As String, sheetKey As String
+    Dim lastRowB As Long, lastColB As Long
+    Dim startDataRow As Long, textColsB As Long
+    Dim r As Long, c As Long
+    Dim cellAddress As String
+    Dim numVal As Double
+    Dim folderObj As Object, subFolder As Object, fil As Object
+    Dim wsSettings As Worksheet
+    Dim i As Long, lastRowSet As Long
+    Dim fileName As String
+    Dim v As Variant
+
+    On Error GoTo ErrorHandler
+    Application.ScreenUpdating = False
+    Application.Calculation = xlCalculationManual
+    Application.DisplayAlerts = False
+    Application.EnableEvents = False
+
+    Set shell = CreateObject("Shell.Application")
+    Set folder = shell.BrowseForFolder(0, "Select the project root folder (contains FORMS1405talfigh.xls and branch folders)", 0, 0)
+    If folder Is Nothing Then GoTo Cleanup
+    mainFolder = folder.Self.Path
+
+    Set fso = CreateObject("Scripting.FileSystemObject")
+    Set branchFilePaths = CreateObject("Scripting.Dictionary"): branchFilePaths.CompareMode = vbTextCompare
+    Set sumsMap = CreateObject("Scripting.Dictionary")
+    Set appendData = CreateObject("Scripting.Dictionary")
+    Set includeSheets = CreateObject("Scripting.Dictionary")
+    Set Ostart = CreateObject("Scripting.Dictionary")
+    Set Otxt = CreateObject("Scripting.Dictionary")
+    Set Oincl = CreateObject("Scripting.Dictionary")
+    Set Ofull = CreateObject("Scripting.Dictionary")
+    Set Oappend = CreateObject("Scripting.Dictionary")
+
+    If Not fso.FolderExists(mainFolder) Then GoTo Cleanup
+
+    Set wsSettings = Nothing
+    On Error Resume Next
+    Set wsSettings = ThisWorkbook.Worksheets("تنظيمات")
+    If wsSettings Is Nothing Then Set wsSettings = ThisWorkbook.Worksheets("Settings")
+    On Error GoTo ErrorHandler
+    If wsSettings Is Nothing Then GoTo Cleanup
+
+    lastRowSet = LastUsedRow(wsSettings)
+    For i = 7 To lastRowSet
+        Dim sheetNameRaw As Variant, textVal As Variant
+        Dim reqVal As Variant, fullVal As Variant, appendVal As Variant, startVal As Variant
+        Dim appendMode As String
+
+        sheetNameRaw = wsSettings.Cells(i, 1).Value
+        If Len(Trim(CStr(sheetNameRaw))) = 0 Then Exit For
+
+        sheetName = Trim(CStr(sheetNameRaw))
+        sheetKey = NormalizeFa(sheetName)
+        textVal = wsSettings.Cells(i, 2).Value
+        reqVal = wsSettings.Cells(i, 3).Value
+        fullVal = wsSettings.Cells(i, 4).Value
+        appendVal = wsSettings.Cells(i, 5).Value
+        startVal = wsSettings.Cells(i, 7).Value
+
+        includeSheets(sheetKey) = True
+        If VBA.IsNumeric(textVal) Then Otxt(sheetKey) = CLng(textVal)
+        If VBA.IsNumeric(startVal) And CLng(startVal) > 0 Then Ostart(sheetKey) = CLng(startVal)
+
+        appendMode = LCase(Trim(CStr(appendVal)))
+        If InStr(appendMode, "append") > 0 Or InStr(appendMode, "full") > 0 Or appendMode = "جمع کامل" Or appendMode = "تجميع کامل" Then
+            Oappend(sheetKey) = True
+        Else
+            Oappend(sheetKey) = False
+            Ofull(sheetKey) = True
+        End If
+
+        If includeSheets.Exists(sheetKey) Then
+            Dim fullTxt As String: fullTxt = LCase(Trim(CStr(fullVal)))
+            If fullTxt = "no" Or fullTxt = "n" Or fullTxt = "0" Or fullTxt = "خير" Then
+                If Len(Trim(CStr(reqVal))) > 0 Then
+                    Oincl(sheetKey) = ParseColListToNumbers(CStr(reqVal))
+                End If
+            ElseIf fullTxt = "yes" Or fullTxt = "y" Or fullTxt = "1" Or fullTxt = "بله" Then
+                Ofull(sheetKey) = True
+            End If
+        End If
+    Next i
+
+    Set folderObj = CreateObject("Scripting.FileSystemObject").GetFolder(mainFolder)
+    For Each subFolder In folderObj.SubFolders
+        If VBA.IsNumeric(subFolder.Name) Then
+            On Error Resume Next
+            For Each fil In subFolder.Files
+                fileName = fil.Name
+                If InStr(1, fileName, "shob", vbTextCompare) > 0 Then
+                    If (fileName Like "*.xls") Or (fileName Like "*.xlsx") Or (fileName Like "*.xlsm") Then
+                        branchFilePaths(CStr(subFolder.Name)) = subFolder.Path & "\" & fileName
+                        Exit For
+                    End If
+                End If
+            Next fil
+            On Error GoTo ErrorHandler
+        End If
+    Next subFolder
+
+    If branchFilePaths.Count = 0 Then GoTo Cleanup
+
+    Dim branchCounter As Long: branchCounter = 0
+    For Each branchKey In branchFilePaths.Keys
+        branchCounter = branchCounter + 1
+        On Error Resume Next
+        Set wbBranch = Workbooks.Open(branchFilePaths(branchKey), ReadOnly:=True, UpdateLinks:=False)
+        On Error GoTo ErrorHandler
+        If wbBranch Is Nothing Then GoTo NextBranch
+
+        For Each wsBranch In wbBranch.Worksheets
+            If wsBranch.Visible = xlSheetVisible Then
+                sheetName = Trim(wsBranch.Name)
+                If LCase(sheetName) = "info" Or LCase(sheetName) = "اطلاعات" Then GoTo NextBranchSheet
+
+                sheetKey = NormalizeFa(sheetName)
+                If Not includeSheets.Exists(sheetKey) Then GoTo NextBranchSheet
+
+                lastRowB = LastUsedRow(wsBranch)
+                lastColB = LastUsedCol(wsBranch)
+                If lastRowB = 0 Or lastColB = 0 Then GoTo NextBranchSheet
+
+                textColsB = DetectTextColumns(wsBranch)
+                If Otxt.Exists(sheetKey) Then textColsB = CLng(Otxt(sheetKey))
+                If textColsB < 0 Then textColsB = 0
+
+                If Ostart.Exists(sheetKey) Then startDataRow = CLng(Ostart(sheetKey)) Else startDataRow = 3
+                If startDataRow < 1 Then startDataRow = 1
+                If startDataRow > lastRowB Then GoTo NextBranchSheet
+
+                If Oappend.Exists(sheetKey) And Oappend(sheetKey) = True Then
+                    For r = startDataRow To lastRowB
+                        If Not RowIsEmpty(wsBranch, r, 1, lastColB) Then
+                            StoreRowForAppend appendData, sheetKey, CStr(branchKey), wsBranch, r, lastColB
+                        End If
+                    Next r
+                Else
+                    If Not sumsMap.Exists(sheetKey) Then Set sumsMap(sheetKey) = CreateObject("Scripting.Dictionary")
+                    Dim startRowSum As Long
+                    If Ostart.Exists(sheetKey) Then startRowSum = CLng(Ostart(sheetKey)) Else startRowSum = 3
+                    Dim rr As Long, cc As Long
+                    For rr = startRowSum To lastRowB
+                        If Not RowIsEmpty(wsBranch, rr, 1, lastColB) Then
+                            For cc = 1 To lastColB
+                                If (Ofull.Exists(sheetKey) And Ofull(sheetKey) = True And cc > textColsB + 1) Or (Oincl.Exists(sheetKey) And InIntArray(Oincl(sheetKey), cc)) Then
+                                    v = wsBranch.Cells(rr, cc).Value2
+                                    If Not IsDateFormatted(wsBranch.Cells(rr, cc)) Then
+                                        If VBA.IsNumeric(v) Then
+                                            numVal = CDbl(v)
+                                            cellAddress = wsBranch.Cells(rr, cc).Address(False, False)
+                                            If Not sumsMap(sheetKey).Exists(cellAddress) Then sumsMap(sheetKey)(cellAddress) = 0#
+                                            sumsMap(sheetKey)(cellAddress) = CDbl(sumsMap(sheetKey)(cellAddress)) + numVal
+                                        End If
+                                    End If
+                                End If
+                            Next cc
+                        End If
+                    Next rr
+                End If
+            End If
+NextBranchSheet:
+        Next wsBranch
+        wbBranch.Close SaveChanges:=False
+NextBranch:
+    Next branchKey
+
+    templatePath = FindTemplateFile(mainFolder)
+    If Len(templatePath) = 0 Then GoTo Cleanup
+    Set wbTemplate = Workbooks.Open(templatePath, ReadOnly:=False, UpdateLinks:=False)
+
+    Dim wsName As String, insertRow As Long, colNum As Long
+    Dim textColsT As Long, v2 As Variant, maxCol As Long, k As Long
+    Dim rowData As Object, allKeys As Variant
+
+    Dim ws As Worksheet
+    For Each ws In wbTemplate.Worksheets
+        If ws.Visible = xlSheetVisible Then
+            wsName = Trim(ws.Name)
+            If LCase(wsName) <> "info" And LCase(wsName) <> "اطلاعات" Then
+                sheetKey = NormalizeFa(wsName)
+                If includeSheets.Exists(sheetKey) Then
+                    If Oappend.Exists(sheetKey) And Oappend(sheetKey) = True Then
+                        If appendData.Exists(sheetKey) Then
+                            allKeys = appendData(sheetKey).Keys
+                            insertRow = LastUsedRow(ws) + 1
+                            For k = LBound(allKeys) To UBound(allKeys)
+                                Set rowData = appendData(sheetKey)(allKeys(k))
+                                maxCol = rowData("MaxCol")
+                                For colNum = 1 To maxCol
+                                    If rowData.Exists("C" & colNum) Then
+                                        v2 = rowData("C" & colNum)
+                                        If IsEmpty(v2) Or Len(Trim$(CStr(v2))) = 0 Then
+                                            ws.Cells(insertRow, colNum).ClearContents
+                                        ElseIf VBA.IsNumeric(v2) Then
+                                            ws.Cells(insertRow, colNum).NumberFormat = "General"
+                                            ws.Cells(insertRow, colNum).Value = CDbl(v2)
+                                        Else
+                                            ws.Cells(insertRow, colNum).Value = v2
+                                        End If
+                                    End If
+                                Next colNum
+                                insertRow = insertRow + 1
+                            Next k
+                        End If
+                    Else
+                        If sumsMap.Exists(sheetKey) Then
+                            Dim addrKey As Variant, total As Double
+                            For Each addrKey In sumsMap(sheetKey).Keys
+                                total = CDbl(sumsMap(sheetKey)(addrKey))
+                                If Abs(total) > 0.0000000001 Then
+                                    ws.Range(addrKey).NumberFormat = "General"
+                                    ws.Range(addrKey).Value = total
+                                Else
+                                    ' leave blank if zero
+                                End If
+                            Next addrKey
+                        End If
+                    End If
+                End If
+            End If
+        End If
+    Next ws
+
+    Dim newTemplatePath As String
+    newTemplatePath = BuildOutputPathAsXls(mainFolder, templatePath)
+    wbTemplate.SaveAs Filename:=newTemplatePath, FileFormat:=xlExcel8, CreateBackup:=False
+    wbTemplate.Close SaveChanges:=False
+
+    ' show success dialog (safe)
+    ShowSuccess
+
+Cleanup:
+    Application.ScreenUpdating = True
+    Application.Calculation = xlCalculationAutomatic
+    Application.DisplayAlerts = True
+    Application.EnableEvents = True
+    On Error Resume Next
+    If Not wbBranch Is Nothing Then wbBranch.Close SaveChanges:=False
+    If Not wbTemplate Is Nothing Then wbTemplate.Close SaveChanges:=False
+    Exit Sub
+ErrorHandler:
+    Resume Cleanup
+End Sub
